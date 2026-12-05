@@ -25,12 +25,15 @@ defmodule UckDemo.Application do
       {Phoenix.PubSub, name: UckDemo.PubSub},
       UckDemo.Display,
       UckDemo.Ble,
+      UckDemo.BlePeripheral,
       UckDemoWeb.Endpoint
     ]
 
     with {:ok, pid} <-
            Supervisor.start_link(children, strategy: :one_for_one, name: UckDemo.Supervisor) do
       validate_firmware()
+      # Blue front LED: the application runs.
+      UckDemo.Leds.set("blue", 80)
       {:ok, pid}
     end
   end

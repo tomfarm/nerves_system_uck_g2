@@ -1,9 +1,12 @@
 defmodule UckDemo.Ble do
   @moduledoc """
-  Bluetooth LE scanner on BlueHeron. Starts an active scan once BlueHeron
-  has set up the controller, keeps the last advertisement per address and
-  broadcasts the device list on the `"ble"` PubSub topic every two seconds.
-  Devices silent for a minute drop out.
+  Bluetooth LE scanner on BlueHeron. Keeps the last advertisement per address
+  and broadcasts the device list on the `"ble"` PubSub topic every two
+  seconds; devices silent for a minute drop out.
+
+  The WCN3680 stops advertising while it scans, so the scanner runs in
+  windows of four seconds with sixteen-second pauses, and not at all while a
+  central is connected to `UckDemo.BlePeripheral`.
   """
   use GenServer
 
@@ -14,6 +17,8 @@ defmodule UckDemo.Ble do
 
   @publish_interval :timer.seconds(2)
   @max_age :timer.seconds(60)
+  @scan_window :timer.seconds(4)
+  @scan_pause :timer.seconds(16)
 
   @type device :: %{
           address: String.t(),
@@ -29,9 +34,9 @@ defmodule UckDemo.Ble do
   @spec devices() :: [device()]
   def devices, do: GenServer.call(__MODULE__, :devices)
 
-  @doc "Whether the controller is set up and scanning."
-  @spec scanning?() :: boolean()
-  def scanning?, do: GenServer.call(__MODULE__, :scanning?)
+  @doc "Whether the controller is set up for scanning."
+  @spec ready?() :: boolean()
+  def ready?, do: GenServer.call(__MODULE__, :ready?)
 
   @impl true
   def init(:ok) do
@@ -39,25 +44,28 @@ defmodule UckDemo.Ble do
     if System.find_executable("hciconfig"), do: System.cmd("hciconfig", ["hci0", "down"])
 
     :ok = BlueHeron.Registry.subscribe()
+    Phoenix.PubSub.subscribe(UckDemo.PubSub, "ble_peripheral")
     :timer.send_interval(@publish_interval, :publish)
-    {:ok, %{devices: %{}, scanning: false}, {:continue, :maybe_scan}}
+
+    state = %{devices: %{}, ready: false, scanning: false, connected: false, timer: nil}
+    {:ok, state, {:continue, :maybe_setup}}
   end
 
   @impl true
-  def handle_continue(:maybe_scan, state) do
+  def handle_continue(:maybe_setup, state) do
     case BlueHeron.HCI.Transport.setup_complete?() do
-      true -> {:noreply, start_scan(state)}
+      true -> {:noreply, setup(state)}
       false -> {:noreply, state}
     end
   end
 
   @impl true
   def handle_call(:devices, _from, state), do: {:reply, sorted(state), state}
-  def handle_call(:scanning?, _from, state), do: {:reply, state.scanning, state}
+  def handle_call(:ready?, _from, state), do: {:reply, state.ready, state}
 
   @impl true
   def handle_info({:BLUETOOTH_EVENT_STATE, :HCI_STATE_WORKING}, state) do
-    {:noreply, start_scan(state)}
+    {:noreply, setup(state)}
   end
 
   def handle_info({:HCI_EVENT_PACKET, %AdvertisingReport{devices: reports}}, state) do
@@ -68,32 +76,73 @@ defmodule UckDemo.Ble do
   def handle_info({:HCI_EVENT_PACKET, _other}, state), do: {:noreply, state}
   def handle_info({:HCI_ACL_DATA_PACKET, _packet}, state), do: {:noreply, state}
 
+  def handle_info(:scan_on, %{connected: true} = state) do
+    {:noreply, schedule(state, :scan_on, @scan_pause)}
+  end
+
+  def handle_info(:scan_on, state) do
+    state = set_scan(state, true)
+    {:noreply, schedule(state, :scan_off, @scan_window)}
+  end
+
+  def handle_info(:scan_off, state) do
+    state = set_scan(state, false)
+    {:noreply, schedule(state, :scan_on, @scan_pause)}
+  end
+
+  def handle_info({:peripheral, %{connected: true}}, %{scanning: true} = state) do
+    state = set_scan(%{state | connected: true}, false)
+    {:noreply, schedule(state, :scan_on, @scan_pause)}
+  end
+
+  def handle_info({:peripheral, %{connected: connected}}, state) do
+    {:noreply, %{state | connected: connected}}
+  end
+
+  def handle_info({:pairing, _status, _code}, state), do: {:noreply, state}
+
   def handle_info(:publish, state) do
     cutoff = System.monotonic_time(:millisecond) - @max_age
     state = %{state | devices: Map.filter(state.devices, fn {_, d} -> d.seen >= cutoff end)}
-    Phoenix.PubSub.broadcast(UckDemo.PubSub, "ble", {:ble, state.scanning, sorted(state)})
+    Phoenix.PubSub.broadcast(UckDemo.PubSub, "ble", {:ble, state.ready, sorted(state)})
     {:noreply, state}
   end
 
-  defp start_scan(%{scanning: true} = state), do: state
+  defp setup(%{ready: true} = state), do: state
 
-  defp start_scan(state) do
+  defp setup(state) do
     # Active scan (type 1) asks for scan responses, which usually carry the name.
     params =
       SetScanParameters.new(le_scan_type: 0x01, le_scan_interval: 0x0060, le_scan_window: 0x0030)
 
-    with {:ok, _} <- BlueHeron.HCI.Transport.send_hci(params),
-         {:ok, _} <-
-           BlueHeron.HCI.Transport.send_hci(
-             SetScanEnable.new(le_scan_enable: true, filter_duplicates: false)
-           ) do
-      Logger.info("BLE scan started")
-      %{state | scanning: true}
-    else
+    case BlueHeron.HCI.Transport.send_hci(params) do
+      {:ok, _} ->
+        Logger.info("BLE scanner ready")
+        schedule(%{state | ready: true}, :scan_on, 0)
+
       error ->
-        Logger.warning("BLE scan did not start: #{inspect(error)}")
+        Logger.warning("BLE scan parameters rejected: #{inspect(error)}")
         state
     end
+  end
+
+  defp set_scan(state, enable) do
+    case BlueHeron.HCI.Transport.send_hci(
+           SetScanEnable.new(le_scan_enable: enable, filter_duplicates: false)
+         ) do
+      {:ok, _} ->
+        %{state | scanning: enable}
+
+      error ->
+        Logger.warning("BLE scan enable=#{enable} failed: #{inspect(error)}")
+        state
+    end
+  end
+
+  # One pending timer at a time, so early stops do not start a second cycle.
+  defp schedule(state, message, delay) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    %{state | timer: Process.send_after(self(), message, delay)}
   end
 
   defp record(report, state, now) do

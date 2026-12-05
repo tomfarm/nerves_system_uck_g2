@@ -36,4 +36,6 @@ else
   import_config "target.exs"
 end
 
-config :blue_heron, transport: [module: BlueHeron.HCI.Transport.HCISocket, device: 0]
+config :blue_heron,
+  transport: [module: BlueHeron.HCI.Transport.HCISocket, device: 0],
+  smp: [io_handler: UckDemo.BlePairing]

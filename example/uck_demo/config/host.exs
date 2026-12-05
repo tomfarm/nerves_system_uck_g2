@@ -24,4 +24,5 @@ config :uck_demo, UckDemoWeb.Endpoint, http: [ip: {127, 0, 0, 1}, port: 4010]
 
 config :uck_demo,
   leds_path: Path.expand("../_build/fake_hw/leds", __DIR__),
-  framebuffer: Path.expand("../_build/fake_hw/fb0", __DIR__)
+  framebuffer: Path.expand("../_build/fake_hw/fb0", __DIR__),
+  data_dir: Path.expand("../_build/fake_hw", __DIR__)

@@ -6,7 +6,7 @@ defmodule UckDemoWeb.PanelLive do
   """
   use Phoenix.LiveView
 
-  alias UckDemo.{Ble, Display, Font, Leds}
+  alias UckDemo.{Ble, BlePeripheral, Display, Font, Leds}
 
   @info_interval :timer.seconds(5)
 
@@ -16,6 +16,7 @@ defmodule UckDemoWeb.PanelLive do
       Phoenix.PubSub.subscribe(UckDemo.PubSub, "leds")
       Phoenix.PubSub.subscribe(UckDemo.PubSub, "display")
       Phoenix.PubSub.subscribe(UckDemo.PubSub, "ble")
+      Phoenix.PubSub.subscribe(UckDemo.PubSub, "ble_peripheral")
       :timer.send_interval(@info_interval, :refresh_info)
     end
 
@@ -28,8 +29,10 @@ defmodule UckDemoWeb.PanelLive do
       |> assign(:size, display.size)
       |> assign(:bitmap, display.bitmap)
       |> assign(:info, system_info())
-      |> assign(:ble_scanning, Ble.scanning?())
+      |> assign(:ble_scanning, Ble.ready?())
       |> assign(:ble_devices, Ble.devices())
+      |> assign(:peripheral, BlePeripheral.status())
+      |> assign(:pairing, nil)
 
     {:ok, socket}
   end
@@ -67,6 +70,13 @@ defmodule UckDemoWeb.PanelLive do
 
   def handle_info({:ble, scanning, devices}, socket) do
     {:noreply, assign(socket, ble_scanning: scanning, ble_devices: devices)}
+  end
+
+  def handle_info({:peripheral, status}, socket),
+    do: {:noreply, assign(socket, :peripheral, status)}
+
+  def handle_info({:pairing, status, code}, socket) do
+    {:noreply, assign(socket, :pairing, {status, code})}
   end
 
   def handle_info(:refresh_info, socket), do: {:noreply, assign(socket, :info, system_info())}
@@ -124,6 +134,9 @@ defmodule UckDemoWeb.PanelLive do
 
       <section>
         <h2>Bluetooth LE</h2>
+        <p class="muted">
+          {peripheral_text(@peripheral)}{pairing_text(@pairing)}
+        </p>
         <p :if={!@ble_scanning} class="muted">Controller startet …</p>
         <p :if={@ble_scanning} class="muted">{length(@ble_devices)} Geräte in der letzten Minute</p>
         <table :if={@ble_devices != []} class="ble">
@@ -153,6 +166,16 @@ defmodule UckDemoWeb.PanelLive do
     </main>
     """
   end
+
+  defp peripheral_text(%{advertising: false}), do: "Nicht sichtbar"
+  defp peripheral_text(%{name: name, connected: true}), do: "Sichtbar als #{name} · verbunden"
+  defp peripheral_text(%{name: name}), do: "Sichtbar als #{name}"
+
+  defp pairing_text(nil), do: ""
+  defp pairing_text({:passkey, code}), do: " · Code #{code} am Display"
+  defp pairing_text({:success, _}), do: " · gekoppelt"
+  defp pairing_text({:passkey_mismatch, _}), do: " · Code falsch"
+  defp pairing_text({_fail, _}), do: " · Kopplung fehlgeschlagen"
 
   # -100 dBm is the edge of reception, -40 dBm is right next to the antenna.
   defp rssi_width(rssi),
@@ -192,24 +215,12 @@ defmodule UckDemoWeb.PanelLive do
 
     %{
       hostname: to_string(hostname),
-      ip: ipv4(),
+      ip: UckDemo.SystemInfo.ipv4(),
       kernel: kernel_release(),
       slot: Nerves.Runtime.KV.get("nerves_fw_active") || "–",
       uptime: format_uptime(div(uptime_ms, 1000)),
       memory: "#{div(:erlang.memory(:total), 1_048_576)} MB BEAM"
     }
-  end
-
-  defp ipv4 do
-    {:ok, interfaces} = :inet.getifaddrs()
-
-    interfaces
-    |> Enum.flat_map(fn {_name, opts} -> Keyword.get_values(opts, :addr) end)
-    |> Enum.find(&match?({a, _, _, _} when a != 127, &1))
-    |> case do
-      nil -> "keine IPv4"
-      addr -> addr |> :inet.ntoa() |> to_string()
-    end
   end
 
   defp kernel_release do

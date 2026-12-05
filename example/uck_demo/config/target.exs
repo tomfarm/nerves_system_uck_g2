@@ -107,4 +107,4 @@ config :mdns_lite,
 # import_config "#{Mix.target()}.exs"
 
 config :uck_demo, UckDemoWeb.Endpoint, http: [ip: {0, 0, 0, 0}, port: 80]
-config :uck_demo, leds_path: "/sys/class/leds", framebuffer: "/dev/fb0"
+config :uck_demo, leds_path: "/sys/class/leds", framebuffer: "/dev/fb0", data_dir: "/data"
