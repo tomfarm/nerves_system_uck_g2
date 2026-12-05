@@ -1,64 +1,92 @@
 # nerves_system_uck_g2
 
-Nerves system for the Ubiquiti UniFi Cloud Key Gen2 (UCK-G2), work in progress.
+Nerves system for the Ubiquiti UniFi Cloud Key Gen2 (UCK-G2): Qualcomm APQ8053,
+mainline Linux 6.18, A/B firmware updates through lk2nd. `MIX_TARGET` is `uck_g2`.
 
-## Hardware
+## Hardware support
 
-| Part | Details |
+| Part | Details | Status |
+|---|---|---|
+| CPU | 8× Cortex-A53, 652.8–1804.8 MHz, `schedutil`, CPR4 voltages from the fuses | works |
+| RAM / eMMC | 2 GB, 32 GB eMMC with the Ubiquiti GPT | works |
+| Ethernet | ASIX AX88179 on the dwc3 SuperSpeed lanes, VBUS from the PMI8950 OTG boost | works |
+| Bluetooth | WCNSS (Pronto) with WCN3680, `hci0` through `btqcomsmd` | works, needs firmware (below) |
+| Display | Visionox SP8110, 160×60, 4-bit grey, `/dev/fb0` (`fb_sp8110`) | works |
+| LEDs | LP5562, `/sys/class/leds/{blue,white}` | works |
+| Reset button | TLMM GPIO 93, `KEY_RESTART` | works |
+| microSD | `sdhc_2`, card detect GPIO 133, `mmcblk1` | enabled |
+| Watchdog | APSS watchdog, `/dev/watchdog0`, used by `nerves_heart` | works |
+| Hardware RNG | Qualcomm PRNG, `/dev/hwrng` | works |
+| Thermal | tsens, 9 zones, CPU throttling | works |
+| Rack connector | I2C `i2c_7` (rack controller at 0x51), GPIO 44 and 46 | bus enabled, pinout unknown |
+| USB-C | power input only | no charger driver, use PoE |
+| Battery | PMI8950 charger and fuel gauge | no driver |
+
+## Boot chain and eMMC layout
+
+Stock Qualcomm LK (`aboot`, unlocked, boots unsigned images) → lk2nd at
+`boot` + 0 → Android boot image of the active slot.
+
+The GPT stays unchanged; `fwup.conf` writes to fixed offsets:
+
+| Partition | Use |
 |---|---|
-| SoC | Qualcomm APQ8053 (msm8953), 8× Cortex-A53 |
-| RAM / storage | 2 GB, 32 GB eMMC with the Ubiquiti Android-style GPT |
-| Ethernet | ASIX AX88179 on the dwc3 SuperSpeed lanes only |
-| Ethernet power | PMI8950 SMBCHG OTG boost (VBUS) |
-| LEDs | TI LP5562 on BLSP2 I2C (`i2c_5`), channels 2 (blue) and 3 (white) |
-| Display | 160×60 OLED on `spi_3`, no mainline driver |
-| Debug UART | header J22, 3.3 V, `ttyMSM0` at 115200 |
-| Reset button | TLMM GPIO 93, active low |
+| `boot` (p42) | lk2nd (512 KiB), U-Boot environment (128 KiB at +512 KiB), boot image A (+1 MiB), boot image B (+32 MiB) |
+| `recovery` (p43) | Ubiquiti recovery, never written |
+| `rootfs` (p44) | rootfs A (squashfs) |
+| `persist` (p45) | never written |
+| `overlay` (p46) | rootfs B (squashfs) |
+| `appdata` (p47) | `/root` (f2fs) |
 
-## Boot chain
+lk2nd boots the slot in `nerves_fw_active`. An upgrade sets
+`nerves_fw_validated=0`; lk2nd marks the first boot in `nerves_fw_booted` and
+reverts to the other slot on the next boot if the firmware is still
+unvalidated. Applications call `Nerves.Runtime.validate_firmware/0` once they
+run. Upgrades write the boot image and rootfs only, never lk2nd.
 
-Stock Qualcomm LK (`aboot`) → lk2nd (`boot` partition, offset 0) → Android boot image at
-`boot` + 512 KiB with `Image.gz`, appended DTB and initramfs.
+Holding the reset button for about 5 s at power-on starts the Ubiquiti
+recovery, which accepts a UniFi OS firmware upload over its web UI.
 
-The stock LK ships unlocked (`devinfo`: `is_unlocked=1`) and boots unsigned images. It selects
-the appended DTB by `qcom,msm-id = <304 0>` and `qcom,board-id = <0xfa 0x01>`.
+## Bluetooth firmware
 
-lk2nd loads a 64-bit kernel at `0x80000000`, the DTB at `0x83400000` and the ramdisk at
-`0x83600000`, so the kernel `image_size` has to stay below 52 MiB.
+The WCNSS firmware is Qualcomm's and not part of this system. Copy it from
+the stock root file system (`/lib/firmware`) to `/data/firmware` on the
+device:
+
+```
+/data/firmware/wcnss.mdt
+/data/firmware/wcnss.b00 … wcnss.b12
+/data/firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin
+```
+
+The kernel looks there (`firmware_class.path=/root/firmware`), and
+`/usr/sbin/wcnss-start` (erlinit `--pre-run-exec`) starts the core once
+`/root` is mounted. `hci0` comes up about 13 s after boot.
+
+## First installation
+
+The device has to run the bring-up test kernel from `bringup/` (telnet on
+port 23, eMMC not mounted). `bringup/install-over-telnet.sh` renders the
+`complete` task of a `.fw` file into a sparse image on the host, copies only
+the written regions to the device and checks each one by read-back. Later
+updates go over the network like on any Nerves device.
 
 ## Patches
 
-| Patch | Purpose |
+| Patch | Source |
 |---|---|
-| `patches/linux/0001` | regulator driver for the SMBCHG OTG boost (`qcom,pmi8950-smbchg-otg`) |
-| `patches/linux/0002` | msm8953 USB3 QMP PHY (`qcom,msm8953-qmp-usb3-phy`), tables from the downstream init sequence |
-| `patches/linux/0003` | device tree `apq8053-ubiquiti-uck-g2.dts` |
-| `patches/lk2nd/0001` | lk2nd device entry with the Ubiquiti board ID |
+| `patches/linux/0001` OTG boost regulator for the PMI8950 | this project |
+| `patches/linux/0002` msm8953 USB3 QMP PHY | this project, tables from the vendor device tree |
+| `patches/linux/0003` board device tree, `msm8953-cpufreq.dtsi` | this project; the dtsi from nixos-cloudkey-gen2 |
+| `patches/linux/0004`–`0015` display driver, Bluetooth timing, CPU frequency scaling, QFPROM, hardware RNG | [nixos-cloudkey-gen2](https://github.com/johnpwhite/nixos-cloudkey-gen2) (UCK-G2-PLUS), origin noted in each patch |
+| `lk2nd/patches/0001` device entry, board ID `<250 1>` | this project |
+| `lk2nd/patches/0002` Nerves A/B slot selection and revert | this project |
 
-Kernel: Linux 6.18.66. lk2nd: msm8916-mainline/lk2nd `09fb57e`.
+`lk2nd/build.sh` rebuilds `lk2nd/lk2nd.img` from lk2nd `09fb57e` and these
+patches in a Debian container.
 
-## eMMC layout
+## Example
 
-The GPT stays unchanged. Planned use of the Ubiquiti partitions:
-
-| Partition | Size | Use |
-|---|---|---|
-| `boot` (p42) | 64 MiB | lk2nd, boot images A/B, U-Boot environment |
-| `recovery` (p43) | 64 MiB | Ubiquiti recovery, unchanged |
-| `rootfs` (p44) | 2 GiB | rootfs A |
-| `persist` (p45) | 1 GiB | unchanged |
-| `overlay` (p46) | 6 GiB | rootfs B |
-| `appdata` (p47) | 19 GiB | `/data` |
-
-Holding the reset button for about 5 s at power-on boots the Ubiquiti recovery from
-`recovery`, which accepts a UniFi OS firmware upload over its web UI.
-
-## Bring-up
-
-`bringup/` holds the test setup used before the Nerves system existed:
-
-- `uck_g2_bringup.config`: kernel config fragment on top of arm64 `defconfig`
-- `initramfs/init`: one-shot init that lights the LEDs, starts telnetd after a DHCP lease,
-  stores diagnostics at `boot` + 48 MiB and writes the stock boot image back after 5 minutes
-  unless `/tmp/stay` exists
-- `mk-testboot.sh`: assembles `testboot.img` inside a Debian container
+`example/uck_demo` is a Nerves application with a Phoenix LiveView page on
+port 80: display text with preview, LED brightness, a Bluetooth LE device list
+(BlueHeron with an HCI socket transport) and system facts.

@@ -1,0 +1,35 @@
+version = 1
+
+[[annotations]]
+path = [".gitignore", ".tool-versions", "nerves_defconfig", "REUSE.toml", "mix.exs", "mix.lock", "VERSION", "CHANGELOG.md", "README.md", "config/config.exs"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Buildroot derived or related files
+[[annotations]]
+path = ["Config.in", "post-build.sh", "post-createfs.sh", "mkbootimg.sh"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "The Buildroot developers <buildroot@buildroot.org>"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+# Linux kernel derived or related files
+[[annotations]]
+path = ["linux-6.18.defconfig", "patches/linux/*", "bringup/uck_g2_bringup.config"]
+precedence = "override"
+SPDX-FileCopyrightText = "Various"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+# lk2nd derived files
+[[annotations]]
+path = ["lk2nd/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "The lk2nd contributors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+# Fwup and runtime config files
+[[annotations]]
+path = ["fwup-ops.conf", "fwup.conf", "fwup_include/*", "rootfs_overlay/etc/*", "bringup/initramfs/**", "bringup/mk-testboot.sh"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"

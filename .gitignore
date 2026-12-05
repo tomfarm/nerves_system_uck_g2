@@ -1,2 +1,7 @@
-backup/
-build/
+/_build
+/deps
+/.nerves
+/backup/
+/build/
+*.fw
+/build.log

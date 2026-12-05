@@ -1,0 +1,253 @@
+diff --git i/lk2nd/device/2nd/partition.c w/lk2nd/device/2nd/partition.c
+index 5021f88..dae715e 100644
+--- i/lk2nd/device/2nd/partition.c
++++ w/lk2nd/device/2nd/partition.c
+@@ -1,7 +1,13 @@
+ // SPDX-License-Identifier: BSD-3-Clause
+ /* Copyright (c) 2019-2022, Stephan Gerhold <stephan@gerhold.net> */
+ 
++#include <arch/defines.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <crc32.h>
+ #include <debug.h>
++#include <malloc.h>
++#include <mmc_wrapper.h>
+ #include <dev/flash.h>
+ #include <lib/ptable.h>
+ #include <partition_parser.h>
+@@ -84,6 +90,209 @@ static void partition_split_flash(struct ptable *ptable, const char *base_name,
+ 	base->length -= length;
+ }
+ 
++#ifdef LK2ND_NERVES_AB
++/*
++ * Nerves A/B layout behind lk2nd inside the boot partition:
++ * U-Boot environment (first 128 KiB of 512 KiB), slot A, slot B.
++ * The slot named by nerves_fw_active is renamed to "boot" for aboot.
++ *
++ * Automatic revert: an upgrade sets nerves_fw_validated=0 and
++ * nerves_fw_booted=0. The first boot of the new slot sets nerves_fw_booted=1;
++ * a boot that still finds it unvalidated switches back to the other slot,
++ * provided that slot carries firmware metadata.
++ */
++#define NERVES_ENV_REGION	(512 * 1024)
++#define NERVES_ENV_SIZE		(128 * 1024)
++#define NERVES_SLOT_SIZE	(31 * 1024 * 1024)
++
++static uint32_t nerves_env_crc(const uint8_t *env)
++{
++	return crc32(~0U, env + 4, NERVES_ENV_SIZE - 4) ^ ~0U;
++}
++
++static const char *nerves_env_get(const uint8_t *env, const char *key)
++{
++	const char *p = (const char *)env + 4;
++	const char *end = (const char *)env + NERVES_ENV_SIZE;
++	size_t key_len = strlen(key);
++
++	while (p < end && *p) {
++		size_t len = strnlen(p, end - p);
++
++		if (len > key_len && p[key_len] == '=' && !strncmp(p, key, key_len))
++			return p + key_len + 1;
++		p += len + 1;
++	}
++
++	return NULL;
++}
++
++static bool nerves_env_is(const uint8_t *env, const char *key, const char *value)
++{
++	const char *current = nerves_env_get(env, key);
++
++	return current && !strcmp(current, value);
++}
++
++/* Writes env back with the given variables replaced or appended. */
++static int nerves_env_write(const uint8_t *env, unsigned long long offset,
++			    const char *const *keys, const char *const *values,
++			    int count)
++{
++	const char *p = (const char *)env + 4;
++	const char *end = (const char *)env + NERVES_ENV_SIZE;
++	uint8_t *out;
++	char *o, *o_end;
++	uint32_t crc;
++	int i, ret = -1;
++
++	out = memalign(CACHE_LINE, NERVES_ENV_SIZE);
++	if (!out)
++		return -1;
++
++	memset(out, 0, NERVES_ENV_SIZE);
++	o = (char *)out + 4;
++	/* The environment ends with an empty string, so keep one zero byte. */
++	o_end = (char *)out + NERVES_ENV_SIZE - 1;
++
++	while (p < end && *p) {
++		size_t len = strnlen(p, end - p);
++		bool replaced = false;
++
++		for (i = 0; i < count; i++) {
++			size_t key_len = strlen(keys[i]);
++
++			if (len > key_len && p[key_len] == '=' &&
++			    !strncmp(p, keys[i], key_len))
++				replaced = true;
++		}
++
++		if (!replaced) {
++			if (o + len + 1 > o_end)
++				goto out;
++			memcpy(o, p, len);
++			o += len + 1;
++		}
++		p += len + 1;
++	}
++
++	for (i = 0; i < count; i++) {
++		size_t key_len = strlen(keys[i]);
++		size_t value_len = strlen(values[i]);
++
++		if (o + key_len + value_len + 2 > o_end)
++			goto out;
++		memcpy(o, keys[i], key_len);
++		o[key_len] = '=';
++		memcpy(o + key_len + 1, values[i], value_len);
++		o += key_len + value_len + 2;
++	}
++
++	crc = nerves_env_crc(out);
++	out[0] = crc & 0xff;
++	out[1] = (crc >> 8) & 0xff;
++	out[2] = (crc >> 16) & 0xff;
++	out[3] = crc >> 24;
++
++	if (mmc_write(offset, NERVES_ENV_SIZE, out))
++		dprintf(CRITICAL, "nerves: failed to write environment\n");
++	else
++		ret = 0;
++
++out:
++	free(out);
++	return ret;
++}
++
++static char nerves_select_slot(void)
++{
++	int index = partition_get_index("nerves_env");
++	unsigned long long offset;
++	const char *active;
++	uint32_t stored;
++	uint8_t *env;
++	char slot = 'a';
++
++	if (index == INVALID_PTN)
++		return slot;
++	offset = partition_get_offset(index);
++
++	env = memalign(CACHE_LINE, NERVES_ENV_SIZE);
++	if (!env)
++		return slot;
++
++	if (mmc_read(offset, (uint32_t *)env, NERVES_ENV_SIZE)) {
++		dprintf(CRITICAL, "nerves: failed to read environment\n");
++		goto out;
++	}
++
++	stored = env[0] | env[1] << 8 | env[2] << 16 | (uint32_t)env[3] << 24;
++	if (nerves_env_crc(env) != stored) {
++		dprintf(CRITICAL, "nerves: environment crc mismatch, using slot a\n");
++		goto out;
++	}
++
++	active = nerves_env_get(env, "nerves_fw_active");
++	if (active && (!strcmp(active, "a") || !strcmp(active, "b")))
++		slot = active[0];
++
++	if (nerves_env_is(env, "nerves_fw_validated", "0")) {
++		char other = slot == 'a' ? 'b' : 'a';
++		char other_platform[] = "x.nerves_fw_platform";
++
++		other_platform[0] = other;
++
++		if (!nerves_env_is(env, "nerves_fw_booted", "1")) {
++			const char *keys[] = { "nerves_fw_booted" };
++			const char *values[] = { "1" };
++
++			nerves_env_write(env, offset, keys, values, 1);
++		} else if (nerves_env_get(env, other_platform)) {
++			char other_slot[] = { other, '\0' };
++			const char *keys[] = { "nerves_fw_active",
++					       "nerves_fw_validated",
++					       "nerves_fw_booted" };
++			const char *values[] = { other_slot, "1", "0" };
++
++			dprintf(CRITICAL, "nerves: slot %c was not validated, reverting to %c\n",
++				slot, other);
++			if (!nerves_env_write(env, offset, keys, values, 3))
++				slot = other;
++		}
++	}
++
++out:
++	free(env);
++	return slot;
++}
++
++static void nerves_partition_split_mmc(void)
++{
++	uint32_t block_size = mmc_get_device_blocksize();
++	struct partition_entry *entries = partition_get_partition_entries();
++	int boot, boot_a;
++	char slot;
++
++	partition_split_mmc("boot", "nerves_env", NERVES_ENV_REGION / block_size, false);
++	partition_split_mmc("boot", "boot_a", NERVES_SLOT_SIZE / block_size, false);
++
++	boot = partition_get_index("boot");
++	boot_a = partition_get_index("boot_a");
++	if (boot == INVALID_PTN || boot_a == INVALID_PTN)
++		return;
++
++	slot = nerves_select_slot();
++	dprintf(INFO, "nerves: booting slot %c\n", slot);
++
++	if (slot == 'a') {
++		strlcpy((char *)entries[boot].name, "boot_b", sizeof(entries[boot].name));
++		strlcpy((char *)entries[boot_a].name, "boot", sizeof(entries[boot_a].name));
++	} else {
++		strlcpy((char *)entries[boot_a].name, "boot_a", sizeof(entries[boot_a].name));
++	}
++}
++#endif
++
+ static void lk2nd_partition_split_mmc(void)
+ {
+ 	uint32_t block_size __UNUSED = mmc_get_device_blocksize();
+@@ -92,6 +301,9 @@ static void lk2nd_partition_split_mmc(void)
+ 	partition_split_mmc(LK2ND_PARTITION_BASE, LK2ND_PARTITION_NAME,
+ 			    LK2ND_PARTITION_SIZE / block_size, false);
+ #endif
++#ifdef LK2ND_NERVES_AB
++	nerves_partition_split_mmc();
++#endif
+ }
+ 
+ static void lk2nd_partition_split_flash(void)
+diff --git i/lk2nd/device/2nd/rules.mk w/lk2nd/device/2nd/rules.mk
+index 06d2dd5..21b007d 100644
+--- i/lk2nd/device/2nd/rules.mk
++++ w/lk2nd/device/2nd/rules.mk
+@@ -22,6 +22,10 @@ DEFINES += \
+ 	LK2ND_PARTITION_SIZE=($(LK2ND_PARTITION_SIZE))
+ endif
+ 
++ifeq ($(LK2ND_NERVES_AB),1)
++DEFINES += LK2ND_NERVES_AB=1
++endif
++
+ include $(if $(BUILD_GPL),$(LOCAL_DIR)/gpl/rules.mk)
+ 
+ ifneq ($(OUTBOOTIMG),)

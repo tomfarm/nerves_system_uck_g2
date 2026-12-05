@@ -1,0 +1,14 @@
+#!/bin/sh
+# Starts the WCNSS core (Bluetooth) from /root/firmware. The kernel's own
+# start at probe time runs before /root is mounted and leaves it offline.
+# The firmware is Qualcomm's and not part of this system; see README.md.
+
+[ -f /root/firmware/wcnss.mdt ] || exit 0
+
+for rproc in /sys/class/remoteproc/remoteproc*; do
+	[ "$(cat "$rproc/firmware")" = "wcnss.mdt" ] || continue
+	[ "$(cat "$rproc/state")" = "offline" ] || continue
+	(echo start > "$rproc/state") &
+done
+
+exit 0
