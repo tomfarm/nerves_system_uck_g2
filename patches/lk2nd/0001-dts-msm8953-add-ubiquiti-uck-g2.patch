@@ -1,0 +1,51 @@
+diff --git i/lk2nd/device/dts/msm8953/apq8053-ubiquiti-uck-g2.dts w/lk2nd/device/dts/msm8953/apq8053-ubiquiti-uck-g2.dts
+new file mode 100644
+index 0000000..ec7e6c1
+--- /dev/null
++++ w/lk2nd/device/dts/msm8953/apq8053-ubiquiti-uck-g2.dts
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/dts-v1/;
++
++#include <skeleton64.dtsi>
++#include <lk2nd.dtsi>
++
++/*
++ * The stock bootloader expects an appended DTB, build with LK2ND_QCDTBS="".
++ * The stock bootloader ships unlocked and boots unsigned images.
++ */
++
++/ {
++	qcom,msm-id = <QCOM_ID_APQ8053 0>;
++	qcom,board-id = <0xfa 0x01>;
++};
++
++&lk2nd {
++	model = "Ubiquiti UniFi Cloud Key Gen2";
++	compatible = "ubiquiti,uck-g2";
++
++	lk2nd,dtb-files = "apq8053-ubiquiti-uck-g2";
++	lk2nd,menu-key-strings = "Reset", "Reset";
++
++	gpio-keys {
++		compatible = "gpio-keys";
++
++		reset {
++			lk2nd,code = <KEY_VOLUMEDOWN>;
++			gpios = <&tlmm 93 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
++		};
++	};
++};
+diff --git i/lk2nd/device/dts/msm8953/rules.mk w/lk2nd/device/dts/msm8953/rules.mk
+index bf45e40..dc8fbc8 100644
+--- i/lk2nd/device/dts/msm8953/rules.mk
++++ w/lk2nd/device/dts/msm8953/rules.mk
+@@ -3,6 +3,7 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
+ 
+ ADTBS += \
+ 	$(LOCAL_DIR)/apq8053-lenovo-cd-18781y.dtb \
++	$(LOCAL_DIR)/apq8053-ubiquiti-uck-g2.dtb \
+ 	$(LOCAL_DIR)/msm8953-asus-zenfone3.dtb \
+ 	$(LOCAL_DIR)/msm8953-flipkart-rimob.dtb \
+ 	$(LOCAL_DIR)/msm8953-huawei-cannes.dtb \

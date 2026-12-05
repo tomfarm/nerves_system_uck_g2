@@ -1,0 +1,133 @@
+--- a/drivers/regulator/Kconfig
++++ b/drivers/regulator/Kconfig
+@@ -1168,6 +1168,13 @@
+ 	  Say M here if you want to include support for enabling the VBUS output
+ 	  as a module. The module will be named "qcom_usb_vbus_regulator".
+ 
++config REGULATOR_QCOM_SMBCHG_OTG
++	tristate "Qualcomm SMBCHG OTG boost regulator"
++	depends on SPMI || COMPILE_TEST
++	help
++	  Switches the OTG boost of the SMBCHG charger found in PMI8950 and
++	  PMI8994, which supplies VBUS to USB host ports.
++
+ config REGULATOR_RAA215300
+ 	tristate "Renesas RAA215300 driver"
+ 	select REGMAP_I2C
+--- a/drivers/regulator/Makefile
++++ b/drivers/regulator/Makefile
+@@ -124,6 +124,7 @@
+ obj-$(CONFIG_REGULATOR_QCOM_SMD_RPM) += qcom_smd-regulator.o
+ obj-$(CONFIG_REGULATOR_QCOM_SPMI) += qcom_spmi-regulator.o
+ obj-$(CONFIG_REGULATOR_QCOM_USB_VBUS) += qcom_usb_vbus-regulator.o
++obj-$(CONFIG_REGULATOR_QCOM_SMBCHG_OTG) += qcom-smbchg-otg-regulator.o
+ obj-$(CONFIG_REGULATOR_PALMAS) += palmas-regulator.o
+ obj-$(CONFIG_REGULATOR_PCA9450) += pca9450-regulator.o
+ obj-$(CONFIG_REGULATOR_PF0900) += pf0900-regulator.o
+--- /dev/null
++++ b/drivers/regulator/qcom-smbchg-otg-regulator.c
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OTG boost regulator of the Qualcomm SMBCHG charger (PMI8950/PMI8994).
++ *
++ * Only switches the boost on and off through the BAT_IF command register;
++ * charging stays under hardware control.
++ */
++
++#include <linux/bits.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/of_regulator.h>
++
++#define BAT_IF_CMD_CHG		0x42
++#define OTG_EN			BIT(0)
++
++#define OTG_SEC_ACCESS		0xd0
++#define OTG_SEC_UNLOCK		0xa5
++#define OTG_CFG			0xf1
++#define OTG_EN_CTRL_MASK	GENMASK(3, 2)
++#define OTG_CMD_CTRL_RID_DIS	(BIT(3) | BIT(2))
++
++static const struct regulator_ops smbchg_otg_ops = {
++	.enable = regulator_enable_regmap,
++	.disable = regulator_disable_regmap,
++	.is_enabled = regulator_is_enabled_regmap,
++};
++
++static int smbchg_otg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct regulator_config config = { };
++	struct regulator_desc *desc;
++	struct regulator_dev *rdev;
++	struct regmap *regmap;
++	u32 bat_if, otg;
++	int ret;
++
++	regmap = dev_get_regmap(dev->parent, NULL);
++	if (!regmap)
++		return dev_err_probe(dev, -ENODEV, "no parent regmap\n");
++
++	ret = of_property_read_u32_index(dev->of_node, "reg", 0, &otg);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing otg base\n");
++
++	ret = of_property_read_u32_index(dev->of_node, "reg", 1, &bat_if);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing bat_if base\n");
++
++	/* The enable bit only acts when OTG is under command control. */
++	ret = regmap_write(regmap, otg + OTG_SEC_ACCESS, OTG_SEC_UNLOCK);
++	if (!ret)
++		ret = regmap_update_bits(regmap, otg + OTG_CFG, OTG_EN_CTRL_MASK,
++					 OTG_CMD_CTRL_RID_DIS);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to configure otg\n");
++
++	desc = devm_kzalloc(dev, sizeof(*desc), GFP_KERNEL);
++	if (!desc)
++		return -ENOMEM;
++
++	desc->name = "smbchg-otg";
++	desc->of_match = dev->of_node->name;
++	desc->type = REGULATOR_VOLTAGE;
++	desc->owner = THIS_MODULE;
++	desc->ops = &smbchg_otg_ops;
++	desc->enable_reg = bat_if + BAT_IF_CMD_CHG;
++	desc->enable_mask = OTG_EN;
++	desc->fixed_uV = 5000000;
++	desc->n_voltages = 1;
++
++	config.dev = dev;
++	config.regmap = regmap;
++	config.of_node = dev->of_node;
++	config.init_data = of_get_regulator_init_data(dev, dev->of_node, desc);
++
++	rdev = devm_regulator_register(dev, desc, &config);
++	if (IS_ERR(rdev))
++		return dev_err_probe(dev, PTR_ERR(rdev), "failed to register\n");
++
++	return 0;
++}
++
++static const struct of_device_id smbchg_otg_match[] = {
++	{ .compatible = "qcom,pmi8950-smbchg-otg" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, smbchg_otg_match);
++
++static struct platform_driver smbchg_otg_driver = {
++	.driver = {
++		.name = "qcom-smbchg-otg",
++		.of_match_table = smbchg_otg_match,
++	},
++	.probe = smbchg_otg_probe,
++};
++module_platform_driver(smbchg_otg_driver);
++
++MODULE_DESCRIPTION("Qualcomm SMBCHG OTG boost regulator");
++MODULE_LICENSE("GPL");

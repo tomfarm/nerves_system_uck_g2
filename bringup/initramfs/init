@@ -1,0 +1,124 @@
+#!/bin/busybox sh
+# One-shot bring-up init: signal progress on the front LEDs, offer a telnet
+# shell, then write the stock boot image back and reboot into stock.
+#
+# blue        kernel and init are running
+# white       DHCP lease, telnetd on port 23
+# blinking    no eMMC boot partition found, restore impossible
+
+/bin/busybox --install -s /bin
+export PATH=/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /tmp
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+
+TIMEOUT=300
+
+log() { echo "uck-init: $*" > /dev/kmsg; }
+
+led() {
+	for l in /sys/class/leds/*"$1"*; do
+		[ -e "$l/brightness" ] && echo "$2" > "$l/brightness"
+	done
+}
+
+boot_partition() {
+	for u in /sys/class/block/*/uevent; do
+		if grep -q '^PARTNAME=boot$' "$u"; then
+			echo "/dev/$(sed -n 's/^DEVNAME=//p' "$u")"
+			return
+		fi
+	done
+}
+
+# Diagnostics land at 48 MiB into the boot partition, behind lk2nd and the
+# boot image, where the stock system can read them back.
+save_diagnostics() {
+	mkdir -p /debug
+	mount -t debugfs debugfs /debug 2>/dev/null
+	{
+		echo "== uname"; uname -a
+		echo "== cmdline"; cat /proc/cmdline
+		echo "== devices_deferred"; cat /debug/devices_deferred
+		echo "== usb"
+		for d in /sys/bus/usb/devices/*; do
+			[ -f "$d/idVendor" ] && echo "$(basename "$d") $(cat "$d/idVendor"):$(cat "$d/idProduct") speed=$(cat "$d/speed")"
+		done
+		echo "== net"; ls /sys/class/net
+		echo "== leds"; ls /sys/class/leds
+		echo "== regulators"
+		for r in /sys/class/regulator/*; do
+			echo "$(cat "$r/name") state=$(cat "$r/state" 2>/dev/null) users=$(cat "$r/num_users")"
+		done
+		echo "== regulator_summary"; cat /debug/regulator/regulator_summary
+		echo "== dmesg"; dmesg
+	} > /tmp/diag.txt 2>&1
+	printf "UCKDIAG %08d\n" "$(stat -c %s /tmp/diag.txt)" | cat - /tmp/diag.txt | dd of="$1" bs=4096 seek=12288 conv=fsync 2>/dev/null
+	log "diagnostics saved ($(stat -c %s /tmp/diag.txt) bytes)"
+}
+
+restore() {
+	part=$(boot_partition)
+	if [ -z "$part" ]; then
+		log "no boot partition, cannot restore"
+		while true; do
+			led blue 255; led white 0; sleep 1
+			led blue 0; led white 255; sleep 1
+		done
+	fi
+
+	save_diagnostics "$part"
+
+	size=$(stat -c %s /stock-boot.img)
+	want=$(sha256sum < /stock-boot.img | cut -d' ' -f1)
+	log "restoring stock boot image to $part at 512 KiB"
+	dd if=/stock-boot.img of="$part" bs=4096 seek=128 conv=fsync 2>/dev/null
+	sync
+	echo 3 > /proc/sys/vm/drop_caches
+	got=$(dd if="$part" bs=4096 skip=128 count=$((size / 4096)) 2>/dev/null | sha256sum | cut -d' ' -f1)
+	log "restore verify want=$want got=$got"
+
+	dmesg > /dev/pmsg0
+	sync
+	echo b > /proc/sysrq-trigger
+}
+
+log "init started, $(uname -r)"
+led blue 255
+
+i=0
+while [ ! -e /sys/class/net/eth0 ] && [ $i -lt 60 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+
+if [ -e /sys/class/net/eth0 ]; then
+	log "eth0 present after ${i}s"
+	ip link set eth0 up
+	if udhcpc -i eth0 -t 20 -T 2 -n -q -s /etc/udhcpc.script; then
+		log "dhcp: $(ip -4 addr show eth0 | grep inet)"
+		led white 255
+		telnetd -l /bin/sh
+	else
+		log "dhcp failed"
+		TIMEOUT=0
+	fi
+else
+	log "eth0 missing after ${i}s"
+	TIMEOUT=0
+fi
+
+# Touch /tmp/stay over telnet to keep this kernel running,
+# touch /tmp/restore-now to restore immediately.
+t=0
+while [ $t -lt $TIMEOUT ] || [ -e /tmp/stay ]; do
+	[ -e /tmp/restore-now ] && break
+	sleep 5
+	t=$((t + 5))
+done
+
+restore
