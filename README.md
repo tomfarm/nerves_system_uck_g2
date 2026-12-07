@@ -65,11 +65,35 @@ The kernel looks there (`firmware_class.path=/root/firmware`), and
 
 ## First installation
 
-The device has to run the bring-up test kernel from `bringup/` (telnet on
-port 23, eMMC not mounted). `bringup/install-over-telnet.sh` renders the
-`complete` task of a `.fw` file into a sparse image on the host, copies only
-the written regions to the device and checks each one by read-back. Later
-updates go over the network like on any Nerves device.
+`bin/uck-install` installs Nerves over the network on a unit that runs its
+stock firmware after a factory reset (SSH as `root`, password `ubnt`). It
+needs macOS with `fwup`, `unzip` and the Apple `container` CLI.
+
+```bash
+bin/uck-install <stock-ip> <firmware.fw> [backup-dir]
+```
+
+The script runs these steps:
+
+1. Check the board ID, the bootloader unlock and the partition offsets
+   against `fwup.conf`.
+2. Back up `sbl1`, `aboot`, `devinfo`, `boot`, `recovery`, `misc`,
+   `splash`, both GPT copies, the stock rootfs and the Bluetooth firmware to
+   `backup-dir/<mac>` (default `./uck-backups`), each with a SHA-256 check.
+3. Write lk2nd and an installer boot image (kernel from the `.fw`,
+   `bringup/installer/init` as initramfs: DHCP and telnet on port 23) to
+   `boot` and reboot.
+4. Find the installer by the unit's MAC in the /24 of the stock IP and write
+   the firmware with `bringup/install-over-telnet.sh`. That script renders
+   the `complete` task into a sparse image on the host, copies only the
+   written regions and checks each one by read-back.
+5. Wait for Nerves on SSH, copy the Bluetooth firmware to `/data/firmware`
+   and reboot.
+
+`--resume <installer-ip> <firmware.fw> <unit-backup-dir>` continues from
+step 4 on a unit that already runs the installer kernel.
+`--build-installer <firmware.fw> <out.img>` writes only the installer boot
+image. Later updates go over the network like on any Nerves device.
 
 ## Patches
 

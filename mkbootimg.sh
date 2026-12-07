@@ -1,15 +1,16 @@
 #!/bin/sh
 # Writes an Android boot image (header v0) for lk2nd.
 #
-#   mkbootimg.sh <kernel with appended dtb> <cmdline> <output>
+#   mkbootimg.sh <kernel with appended dtb> <cmdline> <output> [ramdisk]
 #
-# Load addresses match the stock UCK-G2 boot.img. The ramdisk is a single
-# zero byte because the stock aboot rejects images without one.
+# Load addresses match the stock UCK-G2 boot.img. Without a ramdisk the image
+# carries a single zero byte, because the stock aboot rejects an empty one.
 set -eu
 
 kernel=$1
 cmdline=$2
 output=$3
+ramdisk=${4:-}
 
 PAGE_SIZE=4096
 
@@ -30,13 +31,18 @@ if [ ${#cmdline} -ge 512 ]; then
 fi
 
 kernel_size=$(wc -c < "$kernel")
+if [ -n "$ramdisk" ]; then
+	ramdisk_size=$(wc -c < "$ramdisk")
+else
+	ramdisk_size=1
+fi
 header_size=1632
 
 {
 	printf 'ANDROID!'
 	le32 "$kernel_size"
 	le32 $((0x80008000))
-	le32 1
+	le32 "$ramdisk_size"
 	le32 $((0x81000000))
 	le32 0
 	le32 $((0x80f00000))
@@ -52,6 +58,6 @@ header_size=1632
 	pad_to_page "$header_size"
 	cat "$kernel"
 	pad_to_page "$kernel_size"
-	head -c 1 /dev/zero
-	pad_to_page 1
+	if [ -n "$ramdisk" ]; then cat "$ramdisk"; else head -c 1 /dev/zero; fi
+	pad_to_page "$ramdisk_size"
 } > "$output"

@@ -29,7 +29,7 @@ SPDX-License-Identifier = "BSD-3-Clause"
 
 # Fwup and runtime config files
 [[annotations]]
-path = ["fwup-ops.conf", "fwup.conf", "fwup_include/*", "rootfs_overlay/etc/*", "bringup/initramfs/**", "bringup/mk-testboot.sh"]
+path = ["fwup-ops.conf", "fwup.conf", "fwup_include/*", "rootfs_overlay/etc/*", "bringup/initramfs/**", "bringup/installer/**", "bringup/mk-testboot.sh", "bin/uck-install"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "None"
 SPDX-License-Identifier = "CC0-1.0"

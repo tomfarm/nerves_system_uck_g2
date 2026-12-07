@@ -1,0 +1,282 @@
+#!/bin/sh
+# Installs Nerves on a factory-reset UniFi Cloud Key Gen2 over the network.
+#
+#   bin/uck-install [--yes] <stock-ip> <firmware.fw> [backup-dir]
+#   bin/uck-install --resume <installer-ip> <firmware.fw> <unit-backup-dir>
+#   bin/uck-install --build-installer <firmware.fw> <out.img>
+#
+# --resume continues with a unit that already runs the installer kernel;
+# --build-installer only writes the installer boot image.
+#
+# The unit has to run its stock firmware after a factory reset (SSH as root
+# with password "ubnt"). Steps: check model, bootloader unlock and partition
+# offsets; back up the boot chain, GPT, stock rootfs and the Bluetooth
+# firmware; boot an installer kernel from the .fw; write the Nerves firmware
+# with bringup/install-over-telnet.sh; copy the Bluetooth firmware to /data.
+#
+# Needs macOS with fwup, unzip and the Apple container CLI (for busybox).
+set -eu
+
+mode=install
+yes=no
+case "${1:-}" in
+--yes) yes=yes; shift ;;
+--resume) mode=resume; shift ;;
+--build-installer) mode=build; shift ;;
+esac
+
+if [ $# -lt 2 ] || { [ "$mode" != install ] && [ $# -lt 3 ]; }; then
+	sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+	exit 1
+fi
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/uck-install
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+boot_dev=/dev/disk/by-partlabel/boot
+
+step() { printf '\n== %s\n' "$*"; }
+fail() {
+	printf 'error: %s\n' "$*" >&2
+	exit 1
+}
+
+# Stock firmware: password login with the factory password.
+printf '#!/bin/sh\necho ubnt\n' > "$work/askpass"
+chmod 700 "$work/askpass"
+
+stock() {
+	SSH_ASKPASS="$work/askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
+		ssh -o UserKnownHostsFile="$work/known_hosts_stock" -o StrictHostKeyChecking=accept-new \
+		-o PreferredAuthentications=password -o ConnectTimeout=10 -o LogLevel=ERROR \
+		"root@$stock_ip" "$@"
+}
+
+# Nerves: key login with the keys built into the firmware.
+nerves() {
+	ssh -o UserKnownHostsFile="$work/known_hosts_nerves" -o StrictHostKeyChecking=accept-new \
+		-o ConnectTimeout=10 -o LogLevel=ERROR "$@"
+}
+
+# Lowercase MAC with two digits per octet, as macOS arp drops leading zeros.
+norm_mac() {
+	echo "$1" | tr 'A-Z' 'a-z' | awk -F: '{ for (i = 1; i <= NF; i++) printf "%s%02s", (i > 1 ? ":" : ""), $i }' | tr ' ' '0'
+}
+
+# Prints the address in the /24 of the stock IP that answers on $1 and has
+# the unit's MAC, waiting up to $2 seconds.
+find_unit() {
+	port=$1
+	deadline=$(($(date +%s) + $2))
+	prefix=${stock_ip%.*}
+
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		for i in $(seq 1 254); do
+			(nc -z -G 1 "$prefix.$i" "$port" >/dev/null 2>&1 && echo "$prefix.$i" > "$work/open.$i") &
+		done
+		wait
+
+		for f in "$work"/open.*; do
+			[ -e "$f" ] || continue
+			candidate=$(cat "$f")
+			rm -f "$f"
+			seen=$(arp -n "$candidate" | grep -oE '([0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}' || true)
+			if [ -n "$seen" ] && [ "$(norm_mac "$seen")" = "$mac" ]; then
+				echo "$candidate"
+				return 0
+			fi
+		done
+		sleep 5
+	done
+
+	return 1
+}
+
+sha_local() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+build_installer() {
+	fw=$1
+	out=$2
+	if [ ! -x "$cache/busybox" ]; then
+		mkdir -p "$cache"
+		container run --rm -v "$cache:/out" debian:trixie sh -c \
+			'apt-get update -qq && apt-get install -y -qq busybox-static >/dev/null && cp /bin/busybox /out/busybox' \
+			> /dev/null 2>&1 || fail "could not fetch busybox"
+	fi
+
+	rd="$work/initramfs"
+	mkdir -p "$rd/bin" "$rd/etc" "$rd/proc" "$rd/sys" "$rd/dev" "$rd/tmp"
+	cp "$cache/busybox" "$rd/bin/busybox"
+	cp "$here/bringup/installer/init" "$rd/init"
+	cp "$here/bringup/initramfs/etc/udhcpc.script" "$rd/etc/udhcpc.script"
+	chmod 755 "$rd/bin/busybox" "$rd/init" "$rd/etc/udhcpc.script"
+	(cd "$rd" && find . | cpio -o -H newc 2>/dev/null) | gzip -9 > "$work/initramfs.cpio.gz"
+
+	unzip -p "$fw" data/boot-a.img > "$work/boot-a.img"
+	unzip -p "$fw" data/lk2nd.img > "$work/lk2nd.img"
+	kernel_size=$(od -An -tu4 -j 8 -N 4 "$work/boot-a.img" | tr -d ' ')
+	page_size=$(od -An -tu4 -j 36 -N 4 "$work/boot-a.img" | tr -d ' ')
+	dd if="$work/boot-a.img" of="$work/kernel" bs="$page_size" skip=1 2>/dev/null
+	head -c "$kernel_size" "$work/kernel" > "$work/Image.gz-dtb"
+	"$here/mkbootimg.sh" "$work/Image.gz-dtb" "console=ttyMSM0,115200n8" "$out" "$work/initramfs.cpio.gz"
+	echo "installer image $(wc -c < "$out" | tr -d ' ') bytes"
+}
+
+finish() {
+	installer_ip=$1
+	step "Writing Nerves"
+	"$here/bringup/install-over-telnet.sh" "$fw" "$installer_ip"
+	{ sleep 1; echo 'sync; reboot -f'; sleep 1; } | nc "$installer_ip" 23 > /dev/null 2>&1 || true
+
+	step "Waiting for Nerves"
+	nerves_ip=$(find_unit 22 300) || fail "Nerves did not come up on SSH"
+	echo "Nerves at $nerves_ip"
+
+	step "Copying the Bluetooth firmware"
+	mkdir -p "$work/firmware"
+	tar -xf "$backup/wcnss-firmware.tar" -C "$work/firmware"
+	# The application partition is formatted on first boot; give it a moment.
+	sleep 10
+	(
+		cd "$work/firmware"
+		{
+			echo "-mkdir /data/firmware"
+			echo "-mkdir /data/firmware/wlan"
+			echo "-mkdir /data/firmware/wlan/prima"
+			for f in wcnss.*; do echo "put $f /data/firmware/$f"; done
+			echo "put wlan/prima/WCNSS_qcom_wlan_nv.bin /data/firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin"
+		} | sftp -q -b - -o UserKnownHostsFile="$work/known_hosts_nerves" \
+			-o StrictHostKeyChecking=accept-new "$nerves_ip" > /dev/null
+	)
+	nerves "$nerves_ip" 'Nerves.Runtime.reboot()' > /dev/null 2>&1 || true
+
+	step "Done"
+	echo "Nerves runs at $nerves_ip ($mac); Bluetooth comes up after this reboot."
+	echo "Backups: $backup"
+}
+
+case "$mode" in
+build)
+	build_installer "$1" "$2"
+	exit 0
+	;;
+resume)
+	installer_ip=$1
+	stock_ip=$1
+	fw=$2
+	backup=$3
+	mac=$(sed -n 's/^mac: //p' "$backup/unit.txt")
+	[ -n "$mac" ] || fail "$backup/unit.txt has no mac"
+	finish "$installer_ip"
+	exit 0
+	;;
+esac
+
+stock_ip=$1
+fw=$2
+backup_root=${3:-./uck-backups}
+
+[ -f "$fw" ] || fail "firmware $fw not found"
+for tool in fwup unzip container nc; do
+	command -v "$tool" >/dev/null || fail "$tool is not installed"
+done
+fwup -m -i "$fw" | grep -qx 'meta-platform="\{0,1\}uck_g2"\{0,1\}' || fail "$fw is not built for uck_g2"
+
+step "Checking the unit at $stock_ip"
+model=$(stock 'tr -d "\000" < /proc/device-tree/model')
+board_id=$(stock 'od -An -tx1 /proc/device-tree/qcom,board-id' | tr -d ' \n')
+unlocked=$(stock 'dd if=/dev/disk/by-partlabel/devinfo bs=1 skip=16 count=1 2>/dev/null | od -An -tu1' | tr -d ' \n')
+version=$(stock 'cat /usr/lib/version')
+mac=$(norm_mac "$(stock 'cat /sys/class/net/eth0/address')")
+
+echo "model:    $model"
+echo "firmware: $version"
+echo "mac:      $mac"
+
+[ "$board_id" = "000000fa00000001" ] || fail "board-id $board_id is not a Cloud Key Gen2 (000000fa00000001)"
+[ "$unlocked" = "1" ] || fail "the bootloader is locked (devinfo is_unlocked=$unlocked)"
+
+# name start-sector size-in-sectors, as fwup.conf expects them
+cat > "$work/expected" <<'EOF'
+boot 1708032 131072
+recovery 1839104 131072
+rootfs 1970176 4194304
+persist 6291456 2097152
+overlay 8388608 12582912
+appdata 20971520 40099807
+EOF
+
+stock 'for p in boot recovery rootfs persist overlay appdata; do d=$(readlink -f /dev/disk/by-partlabel/$p); d=${d##*/}; echo "$p $(cat /sys/class/block/$d/start) $(cat /sys/class/block/$d/size)"; done' > "$work/actual"
+diff "$work/expected" "$work/actual" > /dev/null || {
+	diff "$work/expected" "$work/actual" >&2 || true
+	fail "the partition layout differs from fwup.conf"
+}
+echo "partitions match fwup.conf"
+
+if [ "$yes" != yes ]; then
+	printf '\nInstall Nerves on %s (%s)? This overwrites UniFi OS. [y/N] ' "$model" "$mac"
+	read -r answer
+	[ "$answer" = "y" ] || [ "$answer" = "Y" ] || fail "cancelled"
+fi
+
+backup="$backup_root/$(echo "$mac" | tr -d ':')"
+step "Backing up to $backup"
+mkdir -p "$backup"
+printf 'model: %s\nfirmware: %s\nmac: %s\n' "$model" "$version" "$mac" > "$backup/unit.txt"
+cp "$work/actual" "$backup/partitions.txt"
+
+backup_region() {
+	name=$1
+	cmd=$2
+	stock "$cmd" > "$backup/$name"
+	remote=$(stock "$cmd | sha256sum" | cut -d' ' -f1)
+	[ "$remote" = "$(sha_local "$backup/$name")" ] || fail "checksum mismatch for $name"
+	echo "$remote  $name" >> "$backup/SHA256SUMS"
+	echo "  $name $(wc -c < "$backup/$name" | tr -d ' ') bytes"
+}
+
+: > "$backup/SHA256SUMS"
+for p in sbl1 aboot devinfo boot recovery misc splash; do
+	backup_region "$p.img" "dd if=/dev/disk/by-partlabel/$p bs=1M 2>/dev/null"
+done
+sectors=$(stock 'cat /sys/block/mmcblk0/size')
+backup_region gpt-primary.bin "dd if=/dev/mmcblk0 bs=512 count=34 2>/dev/null"
+backup_region gpt-backup.bin "dd if=/dev/mmcblk0 bs=512 skip=$((sectors - 33)) count=33 2>/dev/null"
+
+# The stock root file system is a squashfs; bytes_used sits at offset 40.
+rootfs_bytes=$(stock 'dd if=/dev/disk/by-partlabel/rootfs bs=4096 count=1 2>/dev/null' | od -An -tu8 -j 40 -N 8 | tr -d ' ')
+rootfs_mib=$(((rootfs_bytes + 1048575) / 1048576))
+backup_region rootfs-p44.img "dd if=/dev/disk/by-partlabel/rootfs bs=1M count=$rootfs_mib 2>/dev/null"
+
+stock 'cd /lib/firmware && tar -cf - wcnss.mdt wcnss.b* wlan/prima/WCNSS_qcom_wlan_nv.bin' > "$backup/wcnss-firmware.tar"
+tar -tf "$backup/wcnss-firmware.tar" | grep -q '^wcnss.mdt$' || fail "the stock firmware has no wcnss.mdt"
+echo "  wcnss-firmware.tar $(tar -tf "$backup/wcnss-firmware.tar" | wc -l | tr -d ' ') files"
+
+step "Preparing the installer boot image"
+build_installer "$fw" "$work/installer.img"
+
+step "Writing lk2nd and the installer kernel"
+# lk2nd at 0; a zeroed environment makes lk2nd boot slot A at +1 MiB.
+stock "dd of=$boot_dev bs=4096 conv=fsync 2>/dev/null" < "$work/lk2nd.img"
+stock "dd if=/dev/zero of=$boot_dev bs=4096 seek=128 count=32 conv=fsync 2>/dev/null"
+stock "dd of=$boot_dev bs=4096 seek=256 conv=fsync 2>/dev/null" < "$work/installer.img"
+stock 'sync; echo 3 > /proc/sys/vm/drop_caches'
+for check in "lk2nd.img 0" "installer.img 256"; do
+	file=${check% *}
+	seek=${check#* }
+	size=$(wc -c < "$work/$file" | tr -d ' ')
+	got=$(stock "dd if=$boot_dev bs=4096 skip=$seek 2>/dev/null | head -c $size | sha256sum" | cut -d' ' -f1)
+	[ "$got" = "$(sha_local "$work/$file")" ] || fail "read-back of $file failed"
+	echo "  $file ok"
+done
+
+stock 'nohup sh -c "sleep 1; reboot" >/dev/null 2>&1 &'
+echo "rebooting into the installer"
+
+step "Waiting for the installer kernel"
+installer_ip=$(find_unit 23 240) || fail "the installer kernel did not come up on telnet"
+echo "installer at $installer_ip"
+
+finish "$installer_ip"
