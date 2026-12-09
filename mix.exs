@@ -69,7 +69,7 @@ defmodule NervesSystemUckG2.MixProject do
 
   defp description do
     """
-    Nerves System - Ubiquiti UniFi Cloud Key Gen2 (APQ8053, aarch64)
+    Nerves System - Ubiquiti UniFi Cloud Key Gen2 and Gen2 Plus (APQ8053, aarch64)
     """
   end
 

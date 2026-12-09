@@ -24,7 +24,7 @@ container run --rm -v "$work/src:/src" -w /src debian:trixie sh -c '
 	apt-get install -y -qq make python3 gcc-arm-none-eabi device-tree-compiler libfdt-dev >/dev/null
 	make -j"$(nproc)" TOOLCHAIN_PREFIX=arm-none-eabi- \
 		LK2ND_VERSION=uck-g2-'"${LK2ND_COMMIT%"${LK2ND_COMMIT#???????}"}"' \
-		LK2ND_QCDTBS="" LK2ND_ADTBS="apq8053-ubiquiti-uck-g2.dtb" \
+		LK2ND_QCDTBS="" LK2ND_ADTBS="apq8053-ubiquiti-uck-g2.dtb apq8053-ubiquiti-uck-g2-plus.dtb" \
 		LK2ND_NERVES_AB=1 lk2nd-msm8953
 '
 

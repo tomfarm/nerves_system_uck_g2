@@ -1,32 +1,41 @@
 #!/bin/sh
-# Installs Nerves on a factory-reset UniFi Cloud Key Gen2 over the network.
+# Installs Nerves on a factory-reset UniFi Cloud Key Gen2 or Gen2 Plus over the
+# network.
 #
 #   bin/uck-install [--yes] <stock-ip> <firmware.fw> [backup-dir]
 #   bin/uck-install --resume <installer-ip> <firmware.fw> <unit-backup-dir>
+#   bin/uck-install [--yes] --restore <nerves-or-installer-ip> <firmware.fw> <unit-backup-dir | UniFi-OS.bin>
 #   bin/uck-install --build-installer <firmware.fw> <out.img>
 #
 # --resume continues with a unit that already runs the installer kernel;
+# --restore writes the stock firmware back from a backup directory or from a
+# UniFi OS .bin of Ubiquiti (the .fw only provides the installer kernel);
 # --build-installer only writes the installer boot image.
 #
 # The unit has to run its stock firmware after a factory reset (SSH as root
-# with password "ubnt"). Steps: check model, bootloader unlock and partition
-# offsets; back up the boot chain, GPT, stock rootfs and the Bluetooth
-# firmware; boot an installer kernel from the .fw; write the Nerves firmware
-# with bringup/install-over-telnet.sh; copy the Bluetooth firmware to /data.
+# with password "ubnt", or the one in UCK_PASSWORD). Steps: check model,
+# bootloader unlock and partition offsets; back up the boot chain, GPT, stock
+# rootfs and the Bluetooth firmware; boot an installer kernel from the .fw;
+# copy overlay and appdata from there; write the Nerves firmware with
+# bringup/install-over-telnet.sh; copy the Bluetooth firmware to /data.
 #
 # Needs macOS with fwup, unzip and the Apple container CLI (for busybox).
 set -eu
 
 mode=install
 yes=no
-case "${1:-}" in
---yes) yes=yes; shift ;;
---resume) mode=resume; shift ;;
---build-installer) mode=build; shift ;;
-esac
+while :; do
+	case "${1:-}" in
+	--yes) yes=yes; shift ;;
+	--resume) mode=resume; shift ;;
+	--restore) mode=restore; shift ;;
+	--build-installer) mode=build; shift ;;
+	*) break ;;
+	esac
+done
 
-if [ $# -lt 2 ] || { [ "$mode" != install ] && [ $# -lt 3 ]; }; then
-	sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+if [ $# -lt 2 ] || { [ "$mode" = resume ] || [ "$mode" = restore ]; } && [ $# -lt 3 ]; then
+	sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
 	exit 1
 fi
 
@@ -43,14 +52,17 @@ fail() {
 	exit 1
 }
 
-# Stock firmware: password login with the factory password.
-printf '#!/bin/sh\necho ubnt\n' > "$work/askpass"
+# Stock firmware: password login, factory password unless UCK_PASSWORD is set.
+cat > "$work/askpass" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$UCK_PASSWORD"
+EOF
 chmod 700 "$work/askpass"
 
 stock() {
-	SSH_ASKPASS="$work/askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
+	UCK_PASSWORD=${UCK_PASSWORD:-ubnt} SSH_ASKPASS="$work/askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
 		ssh -o UserKnownHostsFile="$work/known_hosts_stock" -o StrictHostKeyChecking=accept-new \
-		-o PreferredAuthentications=password -o ConnectTimeout=10 -o LogLevel=ERROR \
+		-o PreferredAuthentications=keyboard-interactive,password -o ConnectTimeout=10 -o LogLevel=ERROR \
 		"root@$stock_ip" "$@"
 }
 
@@ -124,8 +136,55 @@ build_installer() {
 	echo "installer image $(wc -c < "$out" | tr -d ' ') bytes"
 }
 
+# Runs a command in the installer's telnet shell and prints its output.
+tel() {
+	{ sleep 1; printf '%s\n' "$2"; sleep "${3:-2}"; } | nc "$1" 23 | LC_ALL=C tr -cd '\12\40-\176'
+}
+
+# Copies the stock overlay (p46) and appdata (p47) partitions as gzip images.
+# The stock system keeps them mounted, so they are read from the installer.
+backup_stock_data() {
+	ip=$1
+	step "Backing up overlay and appdata"
+	for part in overlay:46 appdata:47; do
+		name=${part%:*}
+		dev=/dev/mmcblk0p${part#*:}
+		if grep -q "  $name.img\$" "$backup/SHA256SUMS" && [ -s "$backup/$name.img.gz" ]; then
+			echo "  $name.img.gz already there"
+			continue
+		fi
+		tel "$ip" "setsid sh -c 'dd if=$dev bs=1M 2>/dev/null | sha256sum > /tmp/$name.sha' </dev/null >/dev/null 2>&1 &" 1 > /dev/null
+		tel "$ip" "setsid sh -c 'dd if=$dev bs=1M 2>/dev/null | gzip -1 | nc -l -p 9003' </dev/null >/dev/null 2>&1 &" 1 > /dev/null
+		sleep 1
+		nc -d "$ip" 9003 > "$backup/$name.img.gz"
+		remote=
+		while [ -z "$remote" ]; do
+			remote=$(tel "$ip" "cat /tmp/$name.sha" 1 | grep -oE '^[0-9a-f]{64}' || true)
+			[ -n "$remote" ] || sleep 5
+		done
+		got=$(gunzip -c "$backup/$name.img.gz" | shasum -a 256 | cut -d' ' -f1)
+		[ "$got" = "$remote" ] || fail "checksum mismatch for $name ($got != $remote)"
+		echo "$remote  $name.img" >> "$backup/SHA256SUMS"
+		echo "  $name.img.gz $(wc -c < "$backup/$name.img.gz" | tr -d ' ') bytes"
+	done
+}
+
+# Tells the user to keep the backup; printed after the backup and at the end.
+backup_notice() {
+	cat <<EOF
+
+  Keep $backup safe and copy it off this machine.
+  It is the only copy of this unit's UniFi OS and its configuration;
+  'bin/uck-install --restore' writes it back. Without it, a restore needs a
+  UniFi OS .bin from Ubiquiti (fw-update.ui.com) and ends in factory state,
+  and only as long as Ubiquiti offers that firmware.
+
+EOF
+}
+
 finish() {
 	installer_ip=$1
+	backup_stock_data "$installer_ip"
 	step "Writing Nerves"
 	"$here/bringup/install-over-telnet.sh" "$fw" "$installer_ip"
 	{ sleep 1; echo 'sync; reboot -f'; sleep 1; } | nc "$installer_ip" 23 > /dev/null 2>&1 || true
@@ -154,12 +213,213 @@ finish() {
 
 	step "Done"
 	echo "Nerves runs at $nerves_ip ($mac); Bluetooth comes up after this reboot."
-	echo "Backups: $backup"
+	backup_notice
+}
+
+# Waits until the installer shell prints a SHA-256 into /tmp/$2 and prints it.
+tel_wait_sha() {
+	got=
+	while [ -z "$got" ]; do
+		got=$(tel "$1" "cat /tmp/$2" 1 | grep -oE '^[0-9a-f]{64}' || true)
+		[ -n "$got" ] || sleep 3
+	done
+	echo "$got"
+}
+
+# Writes a backup image (raw or .gz) to a block device through the installer
+# and checks the written bytes against SHA256SUMS.
+restore_image() {
+	ip=$1
+	file=$2
+	dev=$3
+	name=$(basename "$file" .gz)
+	want=$(awk -v n="$name" '$2 == n { print $1 }' "$backup/SHA256SUMS")
+	[ -n "$want" ] || fail "$name is not in $backup/SHA256SUMS"
+	case "$file" in
+	*.gz)
+		unpack="gunzip |"
+		size=$(gunzip -c "$file" | wc -c | tr -d ' ')
+		have=$(gunzip -c "$file" | shasum -a 256 | cut -d' ' -f1)
+		;;
+	*)
+		unpack=
+		size=$(wc -c < "$file" | tr -d ' ')
+		have=$(sha_local "$file")
+		;;
+	esac
+	[ "$have" = "$want" ] || fail "$file does not match SHA256SUMS"
+	echo "  $name -> $dev ($size bytes)"
+
+	# busybox nc drops the connection at EOF on its stdin, so keep stdin open.
+	tel "$ip" "rm -f /tmp/restore.done; setsid sh -c 'sleep 3600 | nc -l -p 9004 | { $unpack dd of=$dev bs=1M conv=fsync 2>/dev/null; echo done > /tmp/restore.done; }' </dev/null >/dev/null 2>&1 &" 1 > /dev/null
+	sleep 1
+	nc -w 3 "$ip" 9004 < "$file"
+	until tel "$ip" "cat /tmp/restore.done" 1 | grep -q done; do sleep 3; done
+	tel "$ip" "killall sleep; rm -f /tmp/restore.sha; setsid sh -c 'echo 3 > /proc/sys/vm/drop_caches; head -c $size $dev | sha256sum > /tmp/restore.sha' </dev/null >/dev/null 2>&1 &" 1 > /dev/null
+	got=$(tel_wait_sha "$ip" restore.sha)
+	[ "$got" = "$want" ] || fail "read-back of $name failed ($got != $want)"
+	echo "    ok"
+}
+
+# Boots the installer kernel from a running Nerves through the inactive slot.
+# nerves_fw_validated=0 makes lk2nd return to the Nerves slot on the boot after.
+boot_installer_from_nerves() {
+	ip=$1
+	build_installer "$fw" "$work/installer.img"
+	[ "$(wc -c < "$work/installer.img")" -le $((31 * 1024 * 1024)) ] || fail "installer image larger than a slot"
+	echo "put $work/installer.img /tmp/installer.img" |
+		sftp -q -b - -o UserKnownHostsFile="$work/known_hosts_nerves" -o StrictHostKeyChecking=accept-new "$ip" > /dev/null
+	got=$(nerves "$ip" '
+		active = Nerves.Runtime.KV.get("nerves_fw_active")
+		{slot, offset} = if active == "a", do: {"b", 32 * 1024 * 1024}, else: {"a", 1024 * 1024}
+		data = File.read!("/tmp/installer.img")
+		{:ok, fd} = :file.open(~c"/dev/mmcblk0p42", [:read, :write, :raw, :binary])
+		:ok = :file.pwrite(fd, offset, data)
+		:ok = :file.datasync(fd)
+		{:ok, back} = :file.pread(fd, offset, byte_size(data))
+		:ok = :file.close(fd)
+		:ok = Nerves.Runtime.KV.put(%{"nerves_fw_active" => slot, "nerves_fw_validated" => "0", "nerves_fw_booted" => "0"})
+		IO.puts("sha " <> Base.encode16(:crypto.hash(:sha256, back), case: :lower))
+	' | tr -d '\r' | sed -n 's/^sha //p')
+	[ "$got" = "$(sha_local "$work/installer.img")" ] || fail "writing the installer slot failed"
+	nerves "$ip" 'Nerves.Runtime.reboot()' > /dev/null 2>&1 || true
+	echo "rebooting into the installer"
+}
+
+# Writes the stock partitions back. Without overlay/appdata images the start of
+# both partitions is zeroed; the stock initramfs then finds no "overlay" label
+# and recreates overlay, appdata and persist with mkfs.ext4.
+restore_stock() {
+	ip=$1
+	step "Restoring the stock firmware from $backup"
+	restore_image "$ip" "$backup/rootfs-p44.img" /dev/mmcblk0p44
+	for part in overlay:46 appdata:47; do
+		name=${part%:*}
+		dev=/dev/mmcblk0p${part#*:}
+		if [ -s "$backup/$name.img.gz" ]; then
+			restore_image "$ip" "$backup/$name.img.gz" "$dev"
+		else
+			echo "  $name: no image, clearing $dev for a fresh stock filesystem"
+			tel "$ip" "dd if=/dev/zero of=$dev bs=1M count=16 conv=fsync" 3 > /dev/null
+		fi
+	done
+	# boot last: until then lk2nd still boots the installer or Nerves.
+	restore_image "$ip" "$backup/boot.img" /dev/mmcblk0p42
+	tel "$ip" "sync; reboot -f" 1 > /dev/null || true
+
+	step "Waiting for the stock firmware"
+	stock_up=$(find_unit 22 600) || fail "the stock firmware did not come up on SSH"
+	echo "stock firmware at $stock_up ($mac); the first boot formats the data partitions"
+}
+
+# Checks that the restore source fits the unit: a backup by MAC and SoC
+# serial number, a Ubiquiti .bin by model.
+check_restore_source() {
+	case "$board_id" in
+	000000fa00000001) unit_model=UCKG2 ;;
+	000000fa00000000) unit_model=UCKP ;;
+	*) fail "board-id '$board_id' is neither a Cloud Key Gen2 nor a Gen2 Plus" ;;
+	esac
+	if [ -n "${bin_model:-}" ]; then
+		[ "$bin_model" = "$unit_model" ] || fail "the firmware is for $bin_model, the unit is a $unit_model"
+		return
+	fi
+	want_mac=$(sed -n 's/^mac: //p' "$backup/unit.txt" 2>/dev/null || true)
+	want_serial=$(sed -n 's/^serial: //p' "$backup/unit.txt" 2>/dev/null || true)
+	if [ -n "$want_mac" ] && [ "$want_mac" != "$mac" ]; then
+		fail "$backup belongs to $want_mac, not to $mac"
+	fi
+	if [ -n "$want_serial" ] && [ -n "$serial" ] && [ "$want_serial" != "$serial" ]; then
+		fail "$backup belongs to SoC serial $want_serial, not to $serial"
+	fi
+	[ -n "$want_mac$want_serial" ] || echo "warning: $backup has no unit.txt; MAC and serial unchecked"
+}
+
+# Big-endian 32-bit integer at byte offset $2 of file $1.
+be32() {
+	dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | od -An -tu1 | awk 'NF { print (($1 * 256 + $2) * 256 + $3) * 256 + $4 }'
+}
+
+# Extracts the boot and rootfs sections of a Ubiquiti firmware .bin (UBNT
+# header, then PART sections: 56-byte header, data, CRC and padding) into
+# $2 in the layout of a unit backup. Sets bin_version and bin_model.
+extract_ubnt() {
+	bin=$1
+	out=$2
+	[ "$(head -c 4 "$bin")" = UBNT ] || fail "$bin is not a Ubiquiti firmware (no UBNT header)"
+	bin_version=$(dd if="$bin" bs=1 skip=4 count=64 2>/dev/null | tr -d '\000')
+	bin_model=${bin_version%%.*}
+	mkdir -p "$out"
+	: > "$out/SHA256SUMS"
+	off=268
+	while [ "$(dd if="$bin" bs=1 skip="$off" count=4 2>/dev/null)" = PART ]; do
+		name=$(dd if="$bin" bs=1 skip=$((off + 4)) count=16 2>/dev/null | tr -d '\000')
+		base=$(be32 "$bin" $((off + 40)))
+		size=$(be32 "$bin" $((off + 48)))
+		# Only sections whose eMMC offset matches the stock GPT (and fwup.conf).
+		case "$name:$base" in
+		boot:874512384) file=boot.img ;;
+		rootfs:1008730112) file=rootfs-p44.img ;;
+		*) file= ;;
+		esac
+		if [ -n "$file" ]; then
+			tail -c +$((off + 57)) "$bin" | head -c "$size" > "$out/$file"
+			echo "$(sha_local "$out/$file")  $file" >> "$out/SHA256SUMS"
+			echo "  $name: $size bytes"
+		fi
+		off=$((off + 56 + size + 8))
+	done
+	[ -s "$out/boot.img" ] && [ -s "$out/rootfs-p44.img" ] || fail "$bin has no boot and rootfs sections at the stock offsets"
+	[ "$(head -c 8 "$out/boot.img")" = 'ANDROID!' ] || fail "the boot section is no Android boot image"
+	[ "$(head -c 4 "$out/rootfs-p44.img")" = hsqs ] || fail "the rootfs section is no squashfs"
 }
 
 case "$mode" in
 build)
 	build_installer "$1" "$2"
+	exit 0
+	;;
+restore)
+	stock_ip=$1
+	fw=$2
+	source=$3
+	if [ -f "$source" ]; then
+		step "Extracting boot and rootfs from $source"
+		backup="$work/ubnt"
+		extract_ubnt "$source" "$backup"
+		echo "  firmware $bin_version"
+	else
+		backup=$source
+		[ -f "$backup/SHA256SUMS" ] || fail "$backup has no SHA256SUMS"
+		for f in boot.img rootfs-p44.img; do
+			[ -s "$backup/$f" ] || fail "$backup/$f is missing"
+		done
+	fi
+	if nc -z -G 3 "$stock_ip" 23 > /dev/null 2>&1; then
+		installer_ip=$stock_ip
+		mac=$(norm_mac "$(arp -n "$installer_ip" | grep -oE '([0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}')")
+		serial=$(tel "$installer_ip" "cat /sys/devices/soc0/serial_number" 1 | grep -oE '^[0-9]+' || true)
+		board_id=$(tel "$installer_ip" "od -An -tx1 /proc/device-tree/qcom,board-id" 1 | grep -E '^( [0-9a-f]{2})+' | tr -d ' \r\n')
+		check_restore_source
+	else
+		[ -f "$fw" ] || fail "firmware $fw not found"
+		mac=$(norm_mac "$(nerves "$stock_ip" 'IO.write(File.read!("/sys/class/net/eth0/address"))' | grep -oE '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}')")
+		serial=$(nerves "$stock_ip" 'IO.write(File.read!("/sys/devices/soc0/serial_number"))' | grep -oE '^[0-9]+' || true)
+		board_id=$(nerves "$stock_ip" 'IO.write(Base.encode16(File.read!("/proc/device-tree/qcom,board-id"), case: :lower))' | grep -oE '^[0-9a-f]{16}' || true)
+		[ -n "$mac" ] || fail "no Nerves SSH at $stock_ip"
+		echo "unit: $mac, SoC serial $serial, board-id $board_id"
+		check_restore_source
+		if [ "$yes" != yes ]; then
+			printf '\nRestore the stock firmware on %s from %s? This overwrites Nerves. [y/N] ' "$mac" "$source"
+			read -r answer
+			[ "$answer" = "y" ] || [ "$answer" = "Y" ] || fail "cancelled"
+		fi
+		step "Booting the installer kernel"
+		boot_installer_from_nerves "$stock_ip"
+		installer_ip=$(find_unit 23 240) || fail "the installer kernel did not come up on telnet"
+		echo "installer at $installer_ip"
+	fi
+	restore_stock "$installer_ip"
 	exit 0
 	;;
 resume)
@@ -190,12 +450,17 @@ board_id=$(stock 'od -An -tx1 /proc/device-tree/qcom,board-id' | tr -d ' \n')
 unlocked=$(stock 'dd if=/dev/disk/by-partlabel/devinfo bs=1 skip=16 count=1 2>/dev/null | od -An -tu1' | tr -d ' \n')
 version=$(stock 'cat /usr/lib/version')
 mac=$(norm_mac "$(stock 'cat /sys/class/net/eth0/address')")
+serial=$(stock 'cat /sys/devices/soc0/serial_number' || true)
 
 echo "model:    $model"
 echo "firmware: $version"
 echo "mac:      $mac"
 
-[ "$board_id" = "000000fa00000001" ] || fail "board-id $board_id is not a Cloud Key Gen2 (000000fa00000001)"
+case "$board_id" in
+000000fa00000001) echo "board:    Cloud Key Gen2" ;;
+000000fa00000000) echo "board:    Cloud Key Gen2 Plus" ;;
+*) fail "board-id $board_id is neither a Cloud Key Gen2 (000000fa00000001) nor a Gen2 Plus (000000fa00000000)" ;;
+esac
 [ "$unlocked" = "1" ] || fail "the bootloader is locked (devinfo is_unlocked=$unlocked)"
 
 # name start-sector size-in-sectors, as fwup.conf expects them
@@ -223,8 +488,12 @@ fi
 
 backup="$backup_root/$(echo "$mac" | tr -d ':')"
 step "Backing up to $backup"
+# Keep an earlier backup of this unit, e.g. from before a restore.
+if [ -e "$backup" ]; then
+	mv "$backup" "$backup-$(date +%Y%m%d-%H%M%S)"
+fi
 mkdir -p "$backup"
-printf 'model: %s\nfirmware: %s\nmac: %s\n' "$model" "$version" "$mac" > "$backup/unit.txt"
+printf 'model: %s\nfirmware: %s\nmac: %s\nserial: %s\n' "$model" "$version" "$mac" "$serial" > "$backup/unit.txt"
 cp "$work/actual" "$backup/partitions.txt"
 
 backup_region() {
@@ -253,6 +522,8 @@ backup_region rootfs-p44.img "dd if=/dev/disk/by-partlabel/rootfs bs=1M count=$r
 stock 'cd /lib/firmware && tar -cf - wcnss.mdt wcnss.b* wlan/prima/WCNSS_qcom_wlan_nv.bin' > "$backup/wcnss-firmware.tar"
 tar -tf "$backup/wcnss-firmware.tar" | grep -q '^wcnss.mdt$' || fail "the stock firmware has no wcnss.mdt"
 echo "  wcnss-firmware.tar $(tar -tf "$backup/wcnss-firmware.tar" | wc -l | tr -d ' ') files"
+
+backup_notice
 
 step "Preparing the installer boot image"
 build_installer "$fw" "$work/installer.img"
