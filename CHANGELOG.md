@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.2.1
+
+* The system itself (kernel, device trees, lk2nd, installer) is unchanged from
+  v0.2.0; v0.2.1 republishes the artifact because `README.md` is part of the
+  artifact checksum
+* `README.md`: new part in "SATA on the Plus" on how an application waits for
+  and mounts the disk, which disk tools the system has (busybox `mount`,
+  `mkfs.f2fs`, `fsck.f2fs`; no `mkfs.ext4`, `e2fsck`, `blkid`, `sfdisk`), and
+  formatting the disk as f2fs
+* Example app: `UckDemo.Disk` mounts a whole-disk f2fs read-write at
+  `/data/ssd` and ext4 partitions from UniFi OS read-only; the page lists the
+  volumes with usage, and the heading carries the model name from the device
+  tree
+
 ## v0.2.0
 
 * UniFi Cloud Key Gen2 Plus (UCK-G2-PLUS, board ID `<0xfa 0>`): own device
