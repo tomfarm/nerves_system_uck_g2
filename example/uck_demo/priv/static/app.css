@@ -101,3 +101,6 @@ table.ble td:nth-child(3) { overflow: hidden; text-overflow: ellipsis; max-width
 .rssi { font-variant-numeric: tabular-nums; color: var(--muted); }
 .addr { font-family: ui-monospace, Menlo, monospace; color: var(--muted); font-size: 11px; }
 .bar { display: block; height: 6px; border-radius: 3px; background: var(--accent); }
+table.disk { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.disk td { padding: 3px 6px 3px 0; white-space: nowrap; }
+table.disk td:nth-child(4) { width: 30%; }

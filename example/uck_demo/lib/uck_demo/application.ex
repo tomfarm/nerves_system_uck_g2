@@ -26,6 +26,7 @@ defmodule UckDemo.Application do
       UckDemo.Display,
       UckDemo.Ble,
       UckDemo.BlePeripheral,
+      UckDemo.Disk,
       UckDemoWeb.Endpoint
     ]
 

@@ -221,16 +221,79 @@ USB-C power".
 
 The kernel command line carries `usb-storage.quirks=174c:1153:u` to disable
 UAS. Under UAS, the first read command after attach times out after 30 s and
-triggers a device reset. With `usb-storage`, the disk appears 6.5 s after
-boot, and we measured 288 MiB/s sequential read with a Samsung 850 EVO 250 GB.
-
-The system never mounts or formats the disk, leaving that to your application.
-A disk from UniFi OS has four partitions: `sda1` for swap, `sda2` for var
-(ext4), `sda3` for db (ext4), and `sda4` for data (ext4).
+triggers a device reset. With `usb-storage`, the disk appears about 6.5 s
+after boot, and we measured 288 MiB/s sequential read with a Samsung 850 EVO
+250 GB.
 
 `drivetemp` cannot read the drive temperature behind a USB bridge because
 there is no ATA information VPD page. `smartctl -d sat` can read it, though
 `smartctl` is not part of the system.
+
+The system never mounts or formats the disk, so your application handles that
+at runtime. Mounting at boot through erlinit does not work because erlinit
+runs its mounts before `/dev/sda` exists, and without PoE power the drive does
+not spin up at all. Your application has to wait for the device node and mount
+it once it appears. Because the root filesystem is read-only, put the mount
+point under `/data` or `/tmp`.
+
+The kernel can mount ext4, f2fs, and vfat filesystems. On the UCK-G2-PLUS, the
+system includes busybox `mount` and the f2fs tools, while ext4 utilities and
+`/dev/disk/by-*` links are not included:
+
+| Included | Not included |
+|---|---|
+| `mount`, `umount` (busybox) | `mkfs.ext4`, `e2fsck` |
+| `mkfs.f2fs`, `fsck.f2fs` | `blkid`, `sfdisk`, `/dev/disk/by-*` |
+
+A disk from UniFi OS has four partitions: `sda1` for swap, `sda2` for var
+(ext4), `sda3` for db (ext4), and `sda4` for data (ext4). You can mount those
+ext4 partitions, though you cannot check or recreate them without adding
+`BR2_PACKAGE_E2FSPROGS` to the system.
+
+For your own data, format the disk as f2fs. Because the system has no
+partitioning tool such as `sfdisk`, you can format the whole disk once without
+a partition table. This erases everything on the drive, including any old
+UniFi data:
+
+```elixir
+System.cmd("mkfs.f2fs", ["-f", "-l", "ssd", "/dev/sda"])
+```
+
+Add a task like `MyApp.SSD` to your application's supervision tree to wait for
+`/dev/sda` and mount it at `/data/ssd`:
+
+```elixir
+defmodule MyApp.SSD do
+  @moduledoc "Mounts the SATA disk of the Cloud Key Gen2 Plus at /data/ssd once it appears."
+  use Task, restart: :transient
+
+  @device "/dev/sda"
+  @mountpoint "/data/ssd"
+
+  def start_link(_), do: Task.start_link(&run/0)
+
+  defp run do
+    wait_for(@device, 30)
+    File.mkdir_p!(@mountpoint)
+    {_, 0} = System.cmd("mount", ["-t", "f2fs", "-o", "noatime", @device, @mountpoint])
+  end
+
+  defp wait_for(_path, 0), do: exit(:no_disk)
+
+  defp wait_for(path, tries) do
+    if File.exists?(path), do: :ok, else: (Process.sleep(1000); wait_for(path, tries - 1))
+  end
+end
+```
+
+To mount one of the old UniFi partitions instead, pass for example `/dev/sda4`
+with `-t ext4 -o ro,noload`, which mounts it read-only without replaying the
+journal.
+
+`/dev/sda` is the SATA disk as long as no USB disk is attached to the second
+USB-C port; with one attached, the order can change. To be sure you have the
+internal drive, check that the link `/sys/block/sda` points to a path through
+`2-1.2`, which is the hub port of the SATA bridge.
 
 ## Bluetooth firmware
 
@@ -299,7 +362,24 @@ into the repository.
 
 ## Example application
 
-`example/uck_demo` is a Nerves application that serves a Phoenix LiveView page
-on port 80. From that page you can set the display text with a preview, adjust
-the LED brightness, view a list of Bluetooth LE devices through BlueHeron over
-an HCI socket transport, and read system facts.
+`example/uck_demo` is a Nerves application that runs on both models and serves
+a Phoenix LiveView page on port 80 (also announced over mDNS as `_http._tcp`).
+The page heading is the model name from the device tree, and the page shows
+the display text with a live preview, LED brightness, Bluetooth LE devices
+heard in the last minute through BlueHeron over an HCI socket transport, the
+SATA disk of the Plus, and system facts.
+
+The Cloud Key also advertises over Bluetooth LE as `UCK-<serial>` with a GATT
+service to write the display text and LED brightness and to read a status
+line. Writes require an encrypted link, and the pairing code appears on the
+front display.
+
+The SATA part is `UckDemo.Disk` (`lib/uck_demo/disk.ex`), a working version of
+the approach in "SATA on the Plus". It waits up to 30 s for `/dev/sda` on the
+hub port of the SATA bridge, mounts a whole-disk f2fs read-write at
+`/data/ssd`, and mounts ext4 partitions as UniFi OS leaves them read-only at
+`/data/ssd/<partition>`. It never formats the disk. The page shows each volume
+with its file system, mount point, and usage; on a UCK-G2, or a Plus without
+PoE, it says that there is no disk.
+
+See `example/uck_demo/README.md` for instructions on building it.
