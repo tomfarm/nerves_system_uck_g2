@@ -41,7 +41,7 @@ ID, so one firmware image built with `MIX_TARGET=uck_g2` runs on either model.
 | USB-C | power input only | no charger driver, use PoE |
 | Battery | PMI8950 charger and fuel gauge; Plus: backup lines GPIO 103/104 held high as in the vendor kernel | no driver |
 
-We tested this on one UCK-G2 and one UCK-G2-PLUS: initial installation, an OTA
+Tested on one UCK-G2 and one UCK-G2-PLUS: initial installation, an OTA
 update from slot A to slot B, and, on the UCK-G2, a restore from a backup.
 
 ## Installing Nerves on a Cloud Key
@@ -99,7 +99,7 @@ UCK_PASSWORD='<password>' bin/uck-install <stock-ip> <firmware.fw>
 4. It locates the installer by the unit's MAC in the /24 of the stock IP, then
    copies `overlay` (p46) and `appdata` (p47) into the backup as gzip images
    and checks them with SHA-256. The unit reads about 25 GiB for this, and in
-   our runs the resulting images came out to 0.5–0.9 GB and 20–50 MB. Next,
+   test runs the resulting images came out to 0.5–0.9 GB and 20–50 MB. Next,
    the script writes the firmware with `bringup/install-over-telnet.sh`, which
    renders the `complete` task into a sparse image on your Mac, copies only
    the written regions, and checks each region by reading it back.
@@ -190,10 +190,10 @@ the next boot, the stock initramfs finds no `overlay` label and recreates
 `overlay`, `appdata`, and `persist` with `mkfs.ext4`, as after a factory
 reset. The unit's UniFi configuration is then gone.
 
-We tested restoring from a backup on the UCK-G2 using a pre-v0.2.0 backup,
-which brought it back to UniFi OS 2.4.8 in factory state in about 5 minutes.
-Restoring from a `.bin` is untested on a unit; we only tested extracting the
-images from the UCKG2 6.1.7 `.bin`.
+Tested on the UCK-G2 with a pre-v0.2.0 backup, which brought it back to
+UniFi OS 2.4.8 in factory state in about 5 minutes. Restoring from a `.bin`
+is untested on a unit; only extracting the images from the UCKG2 6.1.7 `.bin`
+is tested.
 
 Without the script, you can also hold the reset button at power-on, open the
 Ubiquiti recovery in a browser, and upload the `.bin`, though that path is
@@ -222,7 +222,7 @@ USB-C power".
 The kernel command line carries `usb-storage.quirks=174c:1153:u` to disable
 UAS. Under UAS, the first read command after attach times out after 30 s and
 triggers a device reset. With `usb-storage`, the disk appears about 6.5 s
-after boot, and we measured 288 MiB/s sequential read with a Samsung 850 EVO
+after boot, and sequential read reaches 288 MiB/s with a Samsung 850 EVO
 250 GB.
 
 `drivetemp` cannot read the drive temperature behind a USB bridge because
