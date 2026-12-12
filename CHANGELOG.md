@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.0
+
+* Samba 4.24.6 (`BR2_PACKAGE_SAMBA4`): `smbd`, `smbpasswd`, `pdbedit`,
+  `smbstatus`, `smbclient` and the VFS modules `fruit`, `streams_xattr` and
+  `catia` for macOS and Time Machine. `rootfs.squashfs` grows from 13 to 29 MB
+* Samba depends on e2fsprogs, so the system now includes `mkfs.ext4`, `e2fsck`
+  and `tune2fs`
+* `README.md`: new section "Samba" on the configuration under `/data`, running
+  smbd under MuonTrap and announcing it over mDNS as a Time Machine
+  destination; the disk tool table in "SATA on the Plus" lists the ext4 tools
+
 ## v0.2.1
 
 * The system itself (kernel, device trees, lk2nd, installer) is unchanged from
