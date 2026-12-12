@@ -236,19 +236,19 @@ not spin up at all. Your application has to wait for the device node and mount
 it once it appears. Because the root filesystem is read-only, put the mount
 point under `/data` or `/tmp`.
 
-The kernel can mount ext4, f2fs, and vfat filesystems. On the UCK-G2-PLUS, the
-system includes busybox `mount` and the f2fs tools, while ext4 utilities and
-`/dev/disk/by-*` links are not included:
+The kernel can mount ext4, f2fs, and vfat filesystems. The system includes
+busybox `mount`, the f2fs tools and, since v0.3.0, the ext4 tools from
+e2fsprogs. The system has no partitioning tools and no `/dev/disk/by-*` links:
 
 | Included | Not included |
 |---|---|
-| `mount`, `umount` (busybox) | `mkfs.ext4`, `e2fsck` |
-| `mkfs.f2fs`, `fsck.f2fs` | `blkid`, `sfdisk`, `/dev/disk/by-*` |
+| `mount`, `umount` (busybox) | `blkid`, `sfdisk` |
+| `mkfs.f2fs`, `fsck.f2fs` | `/dev/disk/by-*` |
+| `mkfs.ext4`, `e2fsck`, `tune2fs` | |
 
 A disk from UniFi OS has four partitions: `sda1` for swap, `sda2` for var
 (ext4), `sda3` for db (ext4), and `sda4` for data (ext4). You can mount those
-ext4 partitions, though you cannot check or recreate them without adding
-`BR2_PACKAGE_E2FSPROGS` to the system.
+ext4 partitions and check them with `e2fsck`.
 
 For your own data, format the disk as f2fs. Because the system has no
 partitioning tool such as `sfdisk`, you can format the whole disk once without
@@ -294,6 +294,89 @@ journal.
 USB-C port; with one attached, the order can change. To be sure you have the
 internal drive, check that the link `/sys/block/sda` points to a path through
 `2-1.2`, which is the hub port of the SATA bridge.
+
+## Samba
+
+Since v0.3.0 the system includes Samba 4.24.6 from Buildroot, so an
+application can share the SATA disk over SMB, Time Machine included.
+`rootfs.squashfs` grows from 13 to 29 MB. Samba installs these programs:
+
+| Program | Use |
+|---|---|
+| `/usr/sbin/smbd` | SMB server |
+| `/usr/bin/smbpasswd`, `/usr/bin/pdbedit` | set and list passwords |
+| `/usr/bin/smbstatus` | connected clients and open shares, as text only; this build has no `--json` |
+| `/usr/bin/smbclient` | test logins |
+
+The VFS modules `fruit`, `streams_xattr` and `catia` for macOS and Time
+Machine are in `/usr/lib/samba/vfs`. f2fs stores the extended attributes that
+`streams_xattr` writes.
+
+The system starts no Samba daemon and has no `smb.conf`. The root filesystem
+is read-only, so your application writes the configuration to `/data` and
+points every Samba directory there:
+
+```ini
+[global]
+  server role = standalone server
+  disable netbios = yes
+  smb ports = 445
+  multicast dns register = no
+  private dir = /data/samba/private
+  lock directory = /data/samba/lock
+  state directory = /data/samba/state
+  cache directory = /data/samba/cache
+  pid directory = /tmp/samba
+  ncalrpc dir = /tmp/samba/ncalrpc
+  username map = /data/samba/users.map
+  vfs objects = catia fruit streams_xattr
+  fruit:metadata = stream
+  fruit:model = TimeCapsule8,119
+
+[TimeMachine]
+  path = /data/ssd/timemachine
+  valid users = root
+  read only = no
+  fruit:time machine = yes
+  fruit:time machine max size = 160G
+```
+
+Nerves has no user account besides root. A username map with the line
+`root = backup` lets the Mac log in as `backup`. `smbpasswd -c
+/data/samba/smb.conf -s -a root` sets the password and reads it twice from
+stdin.
+
+Start smbd under MuonTrap once the disk is mounted:
+
+```elixir
+MuonTrap.Daemon.start_link(
+  "/usr/sbin/smbd",
+  ["--foreground", "--no-process-group", "--debug-stdout", "--configfile=/data/samba/smb.conf"],
+  log_output: :info
+)
+```
+
+The system has no Avahi, so announce the server with `mdns_lite`. With these
+three services a Mac lists the server in the Finder sidebar and offers it as a
+Time Machine destination. `adVN` has to match the share name:
+
+```elixir
+config :mdns_lite,
+  services: [
+    %{protocol: "smb", transport: "tcp", port: 445},
+    %{
+      protocol: "adisk",
+      transport: "tcp",
+      port: 9,
+      txt_payload: ["sys=waMa=0,adVF=0x100", "dk0=adVN=TimeMachine,adVF=0x82"]
+    },
+    %{protocol: "device-info", transport: "tcp", port: 9, txt_payload: ["model=TimeCapsule8,119"]}
+  ]
+```
+
+Tested on a UCK-G2-PLUS with a whole-disk f2fs: macOS finds the server as a
+Time Machine destination and connects over SMB 3.1.1. A full Time Machine
+backup is untested.
 
 ## Bluetooth firmware
 
